@@ -1,0 +1,1297 @@
+\documentclass{article}
+
+\title{A physics-based algorithm for\\ geochronology by LA-ICP-MS}
+\author{Pieter Vermeesch and Stijn Glorie}
+
+
+\usepackage{amsmath,fullpage,natbib,textgreek,graphicx,caption}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+Laser Ablation Inductively Coupled Plasma Mass Spectrometry
+(LA-ICP-MS) underpins much of modern in-situ geochronology, yet most
+current data reduction methods are heuristic, relying on ratio
+averaging, interpolation and detrending. These workflows can be
+non-invertible, dwell-time dependent, and difficult to apply to
+strongly transient signals or systems with substantial inherited
+daughter components.  We introduce a physics-based data reduction
+paradigm that fits model parameters directly to raw time-resolved
+measurements rather than transforming measurements into pre-averaged
+ratios. The model jointly describes parent, daughter and
+non-radiogenic `sister' isotope signals, including blanks, elemental
+and down-hole fractionation, mass bias and isobaric interferences, and
+calibrates these terms against reference materials of known isotopic
+composition.  The formulation remains instrument-agnostic and can be
+routinely adapted to both single-collector and multicollector
+acquisition strategies.
+
+The new approach accommodates both homogeneous reference materials and
+heterogeneous standards defined by isochrons, enabling robust
+treatment of challenging chronometers such as Lu--Hf, Rb--Sr, Re--Os
+and common-Pb-bearing U--Pb systems. It also yields sweep-by-sweep
+atomic abundance estimates, supports physically consistent invertible
+ratio averaging, and enables internal isochron regression without
+subjective selection of flat signal windows.  Applications to real
+Rb--Sr, U--Pb, Re--Os and Lu--Hf datasets demonstrate accurate
+recovery of reference compositions, effective correction of complex
+interferences, and improved precision relative to conventional
+ratio-based approaches. We implement the method in \texttt{KJ}, an
+open-source \texttt{Julia} package with both scripting and text-based
+interfaces. By linking raw measurements, data reduction logic and
+outputs in transparent workflows, this approach advances FAIR
+geochronology with significant potential benefits to the integrity,
+consistency and shelf life of geochronological data.
+\end{abstract}
+
+\section{Introduction}\label{sec:intro}
+
+Laser Ablation Inductively Coupled Plasma Mass Spectrometry is a
+versatile technology for in-situ geochemistry and geochronology.  The
+raw data of a typical LA-ICP-MS session consist of time-series of
+detector signals.  Data reduction software is used to convert these
+signals into estimates of chemical concentration or isotopic
+abundance. Over the past 25 years, numerous algorithms have been
+proposed to achieve this conversion. These include 1) the
+ratio-of-the-means and 2) mean-of-the-ratios approaches
+\citep{fisher2010}; 3) the intercept method \citep{sylvester1997}; 4)
+polynomial or spline regression of the session drift and/or down-hole
+fractionation \citep{paton2011}; and 5) logratio methods
+\citep{mclean2016}.\medskip
+
+All these methods are heuristic and not based on any quantitative
+physical theory. The key advantage of the heuristic methods is their
+flexibility: they can be applied, with minimal modification, to
+elemental concentrations as well as isotopic ratio data. However, the
+heuristic algorithms also have important disadvantages, which reduce
+the accuracy of LA-ICP-MS based geochronology.
+
+\begin{enumerate}
+\item The ratio-of-the-means approach is not easily applicable to
+  transient signals. In the presence of down-hole fractionation or
+  compositional zoning, it requires segmentation of the signals and
+  separate processing of each segment. This approach only works if the
+  rate of change of the transient signal is small compared to the
+  noise levels \citep{ulianov2012}.
+\item The mean-of-the-ratios approach aims to solve the transient
+  signal problem, but has some other disadvantages. First, it is
+  `non-invertible', which means that $(\overline{x/y}) \neq
+  1/(\overline{y/x})$ \citep{mclean2016}. Second, its results are
+  dwell-time dependent, so that $n$ sweeps of $m$ milliseconds yield
+  different results than $n\cdot{k}$ sweeps of $m/k$ milliseconds
+  \citep{ulianov2012}. Third, the mean-of-the-ratios tends to be less
+  precise than the ratio-of-the-means approach, and can even lead to
+  infinite uncertainties when any of the denominator values are zero.
+\item The intercept method is similar to the mean-of-the-ratios
+  approach, and is affected by the same problems although the
+  precision tends to be better.
+\item The spline interpolation approach also has the same problems as
+  the mean-of-the-ratios method, and is additionally affected by
+  unusually complex inter-sample error correlations
+  \citep{mclean2016}.
+\item The logratio method solves the non-invertibility issue but does
+  not solve the dwell-time dependency. For example, the logratio mean
+  for $n=2$ sweeps of $m$ milliseconds equals $(\log[x_1/y_1] +
+  \log[x_2/y_2])/2$, which is not generally equal to
+  $\log[(x_1+x_2)/(y_1+y_2)]$, i.e. the logratio mean of $n\cdot{k}=1$
+  sweep of $m/k$ milliseconds. A second limitation of the logratio
+  approach is its inability to handle zeros or negative values.
+\end{enumerate}
+
+This paper presents a new approach to LA-ICP-MS data reduction that
+solves all these issues. The new method `trains' a quantitative model
+that fits the raw mass spectrometer data of reference materials of
+known age. The model is based on the fundamental equations that govern
+geochronological systems, including the fundamental age equation and
+isochrons.  The model parameters are determined without averaging,
+interpolating, or forming taking ratios of raw signals. Because the
+fundamental age equation is rooted in physics, we call our new
+approach a `physics-based' algorithm. \medskip
+
+Besides solving the non-invertibility and dwell-time dependency
+problems, the physics-based algorithm solves several other problems
+too. It naturally acccounts for the presence of non-radiogenic
+(a.k.a. `inherited', `common' or `initial') daughter nuclides in the
+sample. This makes the method ideally suited for
+`\textbeta-chronometers' such as Lu--Hf, Rb--Sr or Re--Os. It also
+naturally accommodates U--Pb geochronology of apatite, titanite,
+carbonates and other mineral phases that lack purely radiogenic
+reference materials. Although the new method offers the greatest
+advantages for these `challenging' chronometric systems, it is equally
+applicable to zircon dating, which is comparably straightforward
+thanks to the availability of isotopically homogeneous and concordant
+reference materials. Because the new method works with the raw data,
+it produces isotopic ratio estimates for each mass spectrometer sweep,
+which can be used for mapping and depth profiling. A particularly
+promising application is the creation of `internal isochrons' for
+detrital geochronology.
+
+\section{Definitions}\label{sec:definitions}
+
+In order to make the physics-based algorithm as flexible and generally
+applicable as possible, it is useful to introduce the following
+notation:
+
+\begin{description}
+\item{$P$: }{The `parent' isotope (e.g., \textsuperscript{87}Rb,
+  \textsuperscript{176}Lu, \textsuperscript{238}U);}
+\item{$p$: }{A proxy isotope for the parent, often used in
+  \textbeta-chronometery to avoid isobaric interferences with the
+  daughter (e.g., \textsuperscript{85}Rb, \textsuperscript{175}Lu);}
+\item{$D$: }{The `daughter' product of the parent (e.g.,
+  \textsuperscript{87}Sr, \textsuperscript{176}Hf,
+  \textsuperscript{206}Pb);}
+\item{$d$: }{A non-radiogenic `sister' isotope of the daughter element
+  (e.g., \textsuperscript{86}Sr, \textsuperscript{177}Hf,
+  \textsuperscript{207}Pb), to be used as a reference isotope in
+  concordia or isochron diagrams;}
+\item{$b$: }{A proxy (`brother') isotope for $d$, which exists in a
+  constant proportion to $d$ but may be easier to measure (e.g.,
+  \textsuperscript{88}Sr, \textsuperscript{178}Hf);}
+\item{$t_i$: }{The $i$\textsuperscript{th} (out of $n$) time step of
+  the time resolved mass spectrometer measurements;}
+\item{$t_0$: }{`time zero', i.e. the time at which the laser hits the
+  surface of the current sample;}
+\item{$X(t_i)$: }{The true (but unknown) amount of $X$ at time $t_i$,
+  where $X \in \{P, p, D, d, b\}$;}
+\item{$X_m(t_i)$: }{The measured signal of $X$ at time $t_i$;}
+\item{$\epsilon_X$: }{The residual of $X$, i.e. the difference between
+  the predicted and observed values, assumed to be normally
+  distributed with zero mean and variance $s[X]^2$;}
+\item{$\beta_X(t_i)$: }{The time-dependent background (blank) of
+  $X$. This can be a polynomial of order $n(\beta)$ (i.e.,
+  $\beta_X(t_i) = \sum_{j=0}^{n(\beta)} \alpha_{j,X}\,t_i^j$) but
+  other functional forms are also possible;}
+\item{$f(t_i)$: }{The time-dependent elemental fractionation factor
+  between $P$ and $D$, given by a strictly positive function such as
+  the exponent of an $n(f)$\textsuperscript{th} order polynomial
+  (i.e., $f(t_i) =
+  \exp[\sum_{j=1}^{n(f)}\,\alpha_{j,f}\,t_i^{j-1}]$);}
+\item{$h(t_i-t_0)$: }{The down-hole fractionation of the $D/P$-ratio,
+  which causes additional time-resolved drift after $t_0$. This is
+  another strictly positive function such as the exponent of an
+  $n(h)$\textsuperscript{th} polynomial (i.e., $f(t_i) =
+  \exp[\sum_{j=1}^{n(h)}\,\alpha_{j,h}\,(t_i-t_0)^{j-1}]$). Note that
+  $h(t-t_0) = 1$ if the laser is operated in raster mode;}
+\item{$m_X^Y(t_i)$: }{The mass bias between two isotopes $X$ and $Y$
+  (where $X,Y \in \{P, p, D, d, b\}$), which may drift over time
+  (e.g., $m_X^Y(t_i) =
+  \exp[\sum_{j=1}^{n(m)}\,\alpha_{j,m}\,t_i^{j-1}]$);}
+\item{$I_X(t_i)$: }{Isobaric interferences, which are further
+  discussed in Section~\ref{sec:interferences} and are assumed to be
+  zero in the meantime.}
+\end{description}
+
+\section{Calibration}\label{sec:PD}
+
+This section will introduce the physics-based data reduction paradigm
+in several steps, gradually building up the complexity. The model
+consists of some parameters that are fitted to mass spectrometer
+measurements of matrix matched reference materials with known isotopic
+composition.  In the simplest case, these isotopic compositions are
+homogeneous, which means that the relative proportions of $P$, $D$ and
+$d$ are constant (Section~\ref{sec:point}). This assumption can be
+relaxed by allowing the true $P/D$ and $d/D$ ratios to vary along an
+\emph{isochron} (Section~\ref{sec:line}). Isochrons are mixing lines
+between purely radiogenic and purely non-radiogenic end-members. For
+$\beta$-chronometers, the radiogenic end member plots on the
+horizontal axis of an inverse isochron diagram. For U--Pb data, the
+radiogenic end-member falls on the concordia line. The physics-based
+algorithm can easily be generalised to account for this additional
+complexity (Section~\ref{sec:U-Pb}).
+
+\subsection{Homogeneous reference materials}\label{sec:point}
+
+Suppose that the reference material has a fixed isotopic composition:
+\begin{equation}
+  \begin{cases}
+    x = \dfrac{P}{D} \Rightarrow p = x \cdot D \cdot \dfrac{p}{P} \\[2ex]
+    y = \dfrac{d}{D} \Rightarrow b = y \cdot D \cdot \dfrac{b}{d}
+  \end{cases}
+\end{equation}
+
+\noindent then the time-resolved signal intensities can be modelled as
+follows:
+\begin{equation}
+  \begin{cases}
+    p_m(t_i) = x \cdot D(t_i) \cdot f(t_i) \cdot h(t_i-t_0) +
+    I_p(t_i) + \beta_{p}(t_i) + \epsilon_p(t_i)\\
+    b_m(t_i) = y \cdot D(t_i) \cdot \dfrac{b}{d} \cdot m_D^b(t_i) +
+    I_b(t_i) + \beta_{b}(t_i) + \epsilon_b(t_i)\\
+    D_m(t_i) = D(t_i) + I_D(t_i) + \beta_D(t_i) + \epsilon_D(t_i)
+  \end{cases}
+  \label{eq:pointcalibration}
+\end{equation}
+
+Solving Equation~\ref{eq:pointcalibration} involves the following
+steps:
+
+\begin{enumerate}
+  \item Fit the blanks $\beta_{p}(t_i)$, $\beta_{b}(t_i)$ and
+    $\beta_{D}(t_i)$ after extracting the background measurements for
+    all analyses in the analytical sequence (including samples and
+    reference materials);
+  \item Determine the interference corrections $I_{p}(t_i)$,
+    $I_{b}(t_i)$ and $I_{D}(t_i)$, as discussed in
+    Section~\ref{sec:interferences}. For now, we will assume that
+    there are no interferences, so that $I_{p}(t_i) = I_{b}(t_i) =
+    I_{D}(t_i) = 0$;
+  \item Look up the atomic $b/d$ ratio from the IUPAC tables
+    \citep{berglund2011}. If the sister isotope was measured directly
+    (i.e. not by proxy), then $b/d = 1$. Note that the $p/P$ ratio is
+    incorporated into the elemental fractionation correction $f(t_i)$;
+  \item Determine the mass bias correction $m_D^b(t_i)$, as discussed
+    in Section~\ref{sec:bias}. For now, we will assume that there is
+    no mass bias, so that $m_D^b(t_i) = 1$;
+  \item Given $n$ time resolved sets of mass spectrometer measurements
+    made at times $t_i$ for $1\leq{i}\leq{n}$, estimate $D(t_i)$,
+    $f(t_i)$ and $h(t_i-t_0)$ by minimising the error-weighted sum of
+    the squared residuals $\epsilon_p(t_i)$, $\epsilon_b(t_i)$ and
+    $\epsilon_D(t_i)$ (Equation~\ref{eq:SS}):
+\end{enumerate}
+
+\begin{equation}
+  SS = \sum\limits_{i=1}^{n} \Delta_i^T \Sigma^{-1} \Delta_i =
+  \sum\limits_{i=1}^{n}
+  \left[
+    \begin{array}{@{}c@{}}
+      \epsilon_p(t_i) \\
+      \epsilon_b(t_i) \\
+      \epsilon_D(t_i)
+    \end{array}
+    \right]^T
+  \left[
+    \begin{array}{@{}c@{~}c@{~}c@{}}
+      \sigma_p^2 & \sigma_{p,b} & \sigma_{p,D} \\
+      \sigma_{p,b} & \sigma_{b}^2 & \sigma_{b,D} \\
+      \sigma_{p,D} & \sigma_{b,D} & \sigma_{D}^2
+    \end{array}
+    \right]^{-1}
+  \left[
+    \begin{array}{@{}c@{}}
+      \epsilon_p(t_i) \\
+      \epsilon_b(t_i) \\
+      \epsilon_D(t_i)
+    \end{array}
+    \right]
+  \label{eq:SS}
+\end{equation}
+
+\noindent where the covariance matrix $\Sigma$ is estimated from the
+differenced time series of the measurements $p_m(t_i)$, $b_m(t_i)$ and
+$D_m(t_i)$. Minimising Equation~\ref{eq:SS} is a linear problem with
+$2\,n-n(f)-n(h)$ degrees of freedom. It can be solved efficiently
+using an interative procedure:
+
+\begin{enumerate}
+\item\label{it:alpha} Given a set of parameters $\alpha_{j,\ast}$ for
+  $1\leq{j}\leq{n(\ast)}$ with $\ast \in \{f,h\}$, calculate $f(t_i)$
+  and $h(t_i-t_0)$;
+\item\label{it:fh} Given $f(t_i)$ and $h(t_i-t_0)$, estimate $D(t_i)$
+  by solving $\partial{SS}/\partial{D(t_i)}=0$ (details omitted here
+  for brevity);
+\item\label{it:SS} Given $f(t_i)$, $h(t_i-t_0)$ and $D(t_i)$,
+  calculate $SS$ using Equation~\ref{eq:SS};
+\item Repeat steps~\ref{it:alpha}--\ref{it:SS} for different values of
+  $\alpha_{\ast,f}$ and $\alpha_{\ast,h}$ until $SS$ is minimised.
+\end{enumerate}
+
+\subsection{Isochron-based reference materials}\label{sec:line}
+
+The procedure described in Section~\ref{sec:point} requires perfectly
+homogeneous reference materials, in which the $P/D$ and $d/D$ ratios
+are fixed. Such materials are exceedingly rare in nature. In reality,
+the isotopic compositions of most geological materials fall on mixing
+lines between radiogenic and inherited end-member compositions,
+defining isochrons:
+
+\begin{equation}
+  \frac{D}{d} = \left[\frac{D}{d}\right]_0 +
+  \left(e^{\lambda\tau}-1\right)\frac{P}{d}
+  \label{eq:physics}
+\end{equation}
+
+\noindent where $\tau$ is the age and $\left[D/d\right]_0$ is the
+non-radiogenic $D/d$-ratio. Equation~\ref{eq:physics} describes a
+conventional isochron. For reasons that will become apparent in
+Section~\ref{sec:U-Pb}, it is useful to rewrite
+Equation~\ref{eq:physics} in terms of the inverse isochron intercept
+ratios $x_0 = 1/\left(e^{\lambda\tau}-1\right)$ and $y_0 = (d/D)_0$:
+
+\begin{equation}
+  \frac{D}{d} = \frac{1}{y_0} + \frac{1}{x_0}\frac{P}{d}
+  \label{eq:conventional}
+\end{equation}
+
+\noindent or, equivalently \citep{li2021}:
+
+\begin{equation}
+  \frac{d}{D} = y_0 - \frac{y_0}{x_0}\frac{P}{D}
+  \label{eq:inverse}
+\end{equation}
+
+\noindent which can be embedded into the physics-based prediction
+model:
+
+\begin{equation}
+  \begin{cases}
+    p_m(t_i) = P(t_i) \cdot f(t_i) \cdot h(t_i-t_0) +
+    I_p(t_i) + \beta_{p}(t_i) + \epsilon_p(t_i)\\
+    b_m(t_i) = \left[D(t_i) \cdot y_0 - P(t_i) \cdot \dfrac{y_0}{x_0} \right]
+    \cdot \dfrac{b}{d} \cdot m_D^b(t_i) + I_b(t_i) + \beta_{b}(t_i) + \epsilon_b(t_i)\\
+    D_m(t_i) = D(t_i) + I_D(t_i) + \beta_{D}(t_i) + \epsilon_D(t_i)
+  \end{cases}
+  \label{eq:isochroncalibration}
+\end{equation}
+
+Equation~\ref{eq:isochroncalibration} serves the same purpose as
+Equation~\ref{eq:pointcalibration} and can also be solved by
+minimising Equation~\ref{eq:SS}.  The only difference is that the
+number of degrees of freedom has dropped from $2\,n - n(f) - n(h)$ to
+$n - n(f) - n(h)$ with the addition of $n$ unknown $P(t_i)$-values,
+which need to be estimated from the data. Fortunately, the problem is
+still linear and quick to solve because the system of equations
+$\{\partial{SS}/\partial{D(t_i)}=0,\partial{SS}/\partial{P(t_i)}=0\}$
+has a direct solution for any given set of parameters
+$\alpha_{j,\ast}$ for $1\leq{j}\leq{n(\ast)}$ with $\ast\in\{f,h\}$.
+
+\subsection{U--Pb dating}\label{sec:U-Pb}
+
+The new method can be applied to U--Pb dating after a small
+modification. In this section, we will ignore \textsuperscript{204}Pb
+and assume that only \textsuperscript{206}Pb, \textsuperscript{207}Pb
+and \textsuperscript{238}U have been analysed. In this case, the
+physics-based algorithm is based on the so-called semitotal-Pb/U
+regression algorithm.  However, it is possible to generalise the
+method to incorporate \textsuperscript{204}Pb by switching to the
+total-Pb/U regression algorithm of \citet{ludwig1998}.\medskip
+
+A semitotal-Pb/U isochron connects the non-radiogenic
+\textsuperscript{207}Pb/\textsuperscript{206}Pb ratio ($y_0$) with a
+radiogenic \textsuperscript{238}U/\textsuperscript{206}Pb,
+\textsuperscript{207}Pb/\textsuperscript{206}Pb composition ($x_0,
+y_1$) on a Tera-Wasserburg concordia line. Let $P$ stand for
+\textsuperscript{238}U, $D$ for \textsuperscript{206}Pb and $d$ for
+\textsuperscript{207}Pb. Then Equation~\ref{eq:inverse} can be
+modified as follows:
+
+\begin{equation}
+  \frac{d}{D} = y_0 + \frac{y_1-y_0}{x_0}\frac{P}{D}
+  \label{eq:UPb}
+\end{equation}
+
+Equation~\ref{eq:UPb} can then be incorporated into
+Equation~\ref{eq:isochroncalibration}. Minimising Equation~\ref{eq:SS}
+ follows the same procedure as before.\medskip
+
+The physics-based data reduction approach is ideally suited for U--Pb
+dating of minerals such as apatite, rutile or calcite which nearly
+always contain a prominent non-radiogenic component. Conventional data
+reduction of such `impure' materials is usually done in a two-step
+procedure, in which the drift-corrected data are first projected onto
+the concordia line to remove the non-radiogenic component, and the
+projected data are then corrected for fractionation between U and Pb
+\citep{chew2014}. The physics-based procedure is simpler, and
+naturally accounts for the presence of the inherited Pb-component.
+
+\subsection{Pulse/Analog calibration}
+
+Single collector ICP-MS instruments operate in two modes.  Low
+intensity ion beams are measured in `pulse' mode, in which the whole
+secondary electron multiplier is used to amplify the signal.  High
+intensity ion beams are measured in `analog' mode, in which only the
+first dynode is used for ion detection. The intercalibration of these
+two modes is not always perfect, and may drift over time
+\citep{glorie2024}. The physics-based algorithm can be modified to
+capture this drift on a sweep-by-sweep basis, by splitting the drift
+correction into two parts. For example, using a polynomial formulation
+for the drift correction, let $c$ be the pulse/analog cutoff for
+$P_m$, then
+
+\begin{equation}
+  f(t_i) =
+  \exp\!\left[\sum\limits_{j=1}^{n(f)}\left(
+    \alpha_{j,p}[P_m(t_i)] + \alpha_{j,a}[P_m(t_i)] \right) \cdot t^{i-1}\right]
+\end{equation}
+
+\noindent where $\alpha_{j,p}[P_m(t_i)] = 0$ if $P_m[t_i]\geq{c}$ and
+$\alpha_{j,a}[P_m(t_i)] = 0$ if $P_m[t_i] < c$. To determine both
+$\alpha_{j,p}$ and $\alpha_{j,a}$, it is useful to measure reference
+materials that ensure both pulse and analog mode are fully and
+independently calibrated. This may require using different laser
+settings for the same standard, or different standards of variable
+parent concentration.
+
+\subsection{Using multiple primary reference materials}
+
+Elemental fractionation corrections of LA-ICP-MS data require at least
+one primary reference material to determine the parameters
+$\alpha_{j,\ast}$ for $1\leq{j}\leq{n(\ast)}$ with $\ast\in\{f,h\}$.
+However, the physics-based data reduction paradigm can easily
+accommodate multiple primary reference materials with different
+isotopic compositions ($x$ and $y$ if the reference material is
+isotopically homogeneous or $x_0$ and $y_0$ if it is a mixture of
+radiogenic and non-radiogenic components). This requires just a small
+change to Equation~\ref{eq:SS}:
+
+\begin{equation}
+  SS_s = \sum\limits_{i=1}^{n} \Delta_i^T \Sigma_{s(i)}^{-1} \Delta_i
+\end{equation}
+
+\noindent where $\Sigma_{s(i)}$ is the covariance matrix of the
+reference material in which the $i$\textsuperscript{th} mass
+spectrometer cycle was measured. If $n(s)$ primary reference materials
+were used, then $s(i)\in\{1,2,\ldots,n(s)\}$. Using multiple primary
+primary reference materials can be particularly useful in detrital
+studies exhibiting a wide range of $P/D$ ratios. Calibration tends to
+work best when the isotopic composition of the sample is similar to
+that of the reference material. To cover both young and old grains in
+a detrital study, it is beneficial to include both a young and and old
+reference material in the calibration. Of course, it is even more
+important to leave a secondary reference material to assess the
+accuracy of the results \citep{horstwood2016}.
+
+\section{Interferences}\label{sec:interferences}
+
+So far we have assumed that $p$, $b$ and $D$ can be measured free of
+interferences, so that $I_p(t_i)=I_b(t_i)=I_D(t_i)=0$. This assumption
+is generally valid for $\alpha$-geochronometers (U--Pb, Sm--Nd), but
+not for $\beta$-chronometers such as Rb--Sr, Lu--Hf or Re--Os. A
+distinction can be made between two types of interferences:
+poly-isotopic interferences that can be corrected by proxy isotopes
+(Section~\ref{sec:poly-interferences}), and mono-isotopic
+interferences that can be correced by proxy elements
+(Section~\ref{sec:mono-interferences}).
+
+\subsection{Poly-isotopic interferences}\label{sec:poly-interferences}
+
+$\beta$-chronometry is characterised by a perfect isobaric
+interference between the parent and daughter nuclides.  The addition
+of a chemical reaction cell to the beam path of a mass spectrometer
+can greatly reduce this interference by the turning atomic ions of the
+daughter into molecular ions of different mass \citep{zack2016}.
+However, the separation is not complete, as some parent ions may also
+react in the cell to form a molecular ion that interferes with the
+daughter. Occasionally, there are other elements that have isobaric
+isotopes with the parent of daughter of a chronometer. Most
+interferences can be corrected by measuring a proxy isotope of the
+interfering nuclide. For example:
+
+\begin{enumerate}
+\item The reaction products of ${}^{176}$Lu and ${}^{176}$Yb interfere
+  with those of $^{176}$Hf but can be corrected by monitoring
+  ${}^{175}$Lu and ${}^{171}$Yb, respectively;
+\item The reaction products of ${}^{187}$Re interfere with those of
+  ${}^{187}$Os but can be corrected by monitoring ${}^{185}$Re;
+\item The reaction products of ${}^{138}$La and ${}^{138}$Ce interfere
+  with those of $^{138}$Ba but can be corrected by monitoring
+  ${}^{139}$La and ${}^{140}$Ce, respectively.
+\end{enumerate}
+
+Let $X$ be the ion of interest, $Y$ the interfering ion, and $Z$ its
+proxy, then the interference correction can be written as
+
+\begin{equation}
+  \begin{cases}
+  Z(t_i)_m = Z(t_i) + \beta_{Z}(t_i) + \epsilon_Z(t_i)\\
+  I_X(t_i) = Z(t_i) \cdot \dfrac{Y}{Z} \cdot m^{Y}_{Z}(t_i) \\
+  \end{cases}
+\end{equation}
+
+\noindent so that
+
+\begin{equation}
+  I_X(t_i) = \left[Z(t_i) + \beta_{Z}(t_i)\right] \cdot \dfrac{Y}{Z} \cdot m^{Y}_{Z}(t_i) + \epsilon_I(t_i)
+  \label{eq:poly-interference}
+\end{equation}
+
+$Y/Z$ can be obtained from the IUPAC tables isotopic abundance and
+$m^{Y}_{Z}(t_i)$ is the (time-dependent) mass bias, which can be
+ignored (by setting $m^{Y}_{Z}(t_i)=1$) for now, but will be further
+discussed in Section~\ref{sec:bias}.
+
+\subsection{Mono-isotopic interferences}\label{sec:mono-interferences}
+
+The procedure of Section~\ref{sec:poly-interferences} is only
+applicable to elements that have at least two stable isotopes. This is
+true for most interferences, but not for all. For example, Tm
+interferes (as \textsuperscript{169}Tm\textsuperscript{16}O) with
+\textsuperscript{185}Re, but does not have any proxy isotopes.
+Therefore, Equation~\ref{eq:poly-interference} does not apply and
+another strategy must be used. Tm is a rare earth element whose
+conversion rate within the reaction cell can be assumed to be similar
+to that of other rare earths such as Lu. We can take advantage of the
+chemical similarity between the rare earths by using the conversion
+rate of \textsuperscript{175}Lu ($Y$) to
+\textsuperscript{175}Lu\textsuperscript{16}O ($Z$) as a proxy for the
+reaction rate of \textsuperscript{169}Tm ($W$) to
+\textsuperscript{169}Tm\textsuperscript{16}O ($X$):
+
+\begin{equation}
+  \begin{cases}
+    I_X(t_i) = W(t_i) \cdot R^Z_Y(t_i) \\
+    W_m(t_i) = W(t_i) + \beta_W(t_i) + \epsilon_W(t_i)
+  \end{cases}
+\end{equation}
+
+\noindent and
+
+\begin{equation}
+  \begin{cases}
+    Y_m(t_i) = Y(t_i) + \beta_Y(t_i) + \epsilon_Y(t_i)  \\
+    Z_m(t_i) = Y(t_i) \cdot R^Z_Y(t_i) + \epsilon_Z(t_i) 
+  \end{cases}
+  \label{eq:mono-interference}
+\end{equation}
+
+\noindent where $R^Z_Y(t_i)$ is the time-dependent reaction rate,
+which can be written as a positive function of time (e.g., $R^Z_Y(t_i)
+= \exp[\sum_{j=1}^{n(I)}\,\alpha_{j,I}\,t_i^{j-1}]$). The $n(I)$
+coefficients of this function can be estimated by minimising the sum
+of the squared residuals:
+
+\begin{equation}
+  SS_I = \sum\limits_{i=1}^{m} 
+  \left[
+    \begin{array}{@{}c@{}}
+      \epsilon_Y(t_i) \\
+      \epsilon_Z(t_i)
+    \end{array}
+    \right]^T
+  \left[
+    \begin{array}{@{}c@{~}c@{~}c@{}}
+      \sigma_Y^2 & \sigma_{Y,Z} \\
+      \sigma_{Y,Z} & \sigma_{Z}^2
+    \end{array}
+    \right]^{-1}
+  \left[
+    \begin{array}{@{}c@{}}
+      \epsilon_Y(t_i) \\
+      \epsilon_Z(t_i)
+    \end{array}
+    \right]
+  \label{eq:SSI}
+\end{equation}
+
+\noindent where $m$ is the number of time resolved measurements of a
+reference material that is sufficiently rich in rare earth elements to
+measure both $Y$ and $Z$ with good precision. Minimising
+Equation~\ref{eq:SSI} is a linear problem with $n-n(I)$ degrees of
+freedom. The resulting $\alpha_{\ast,I}$-coefficients can be used to
+estimate the interference for the samples and age standards:
+\begin{equation}
+  I_X(t_i) = [W_m(t_i) - \beta_W(t_i)] \cdot R^{Y}_{Z}(t_i) + \epsilon_I(t_i)
+  \label{eq:IX}
+\end{equation}
+
+Note that the procedure for mono-isotopic interference correction can
+also be applied to poly-isotopic interferences. For example, it can be
+used to quantify the reaction rate of ${}^{187}$Re in a Re-rich
+reference material, and then use this value as $R^{Y}_{Z}$ in
+Equation~\ref{eq:IX} \citep{simpson2024}.
+
+\section{Mass bias}\label{sec:bias}
+
+The chemical fractionation between the parent and daughter is
+generally much greater than the physical fractionation between the
+daughter and sister. This is why we have ignored mass bias until
+now. However, a small (percent-level) bias does occur between
+different isotopes of the same element. This mass bias is stronger for
+light elements than for heavy ones, and is well described by an
+exponential fractionation law \citep{young2002}:
+
+\begin{equation}
+  \ln[m^{Z}_{X}(t_i)] = \ln[m^{Y}_{X}(t_i)] \cdot
+  \dfrac{\ln[M(Z)]-\ln[M(X)]}{\ln[M(Y)]-\ln[M(X)]}
+  \label{eq:exponential-law}
+\end{equation}
+
+\noindent where $M(\ast)$ stands for the isotopic mass of $\ast$,
+where $\ast \in \{X,Y,Z\}$ assuming that $X$, $Y$ and $Z$ are isotopes
+of the same element. $m^{Z}_{X}(t_i)$ and $m^{Y}_{X}(t_i)$ might drift
+through time and can be expressed as positive functions of $n(b)$
+parameters (e.g., $m^{Y}_{X}(t_i) =
+\exp[\sum_{j=1}^{n(b)}\,\alpha_{j,b}\,t_i^{j-1}]$). These parameters
+can be estimated by solving the following system of equations:
+
+\begin{equation}
+  \begin{cases}
+    X_m(t_i) = X(t_i) + \beta_{X}(t_i) + \epsilon_X(t_i) \\
+    Y_m(t_i) = X(t_i) \cdot y_0 \cdot m^{Y}_{X}(t_i) + \beta_{Y}(t_i) + \epsilon_Y(t_i)
+  \end{cases}
+  \label{eq:bias}
+\end{equation}
+
+\noindent where $y_0$ is the known $Y/X$-ratio of a reference material
+such as NIST glass. Note the similarity between
+Equations~\ref{eq:mono-interference} and \ref{eq:bias}. The $n(b)$
+parameters of $m^{Y}_{X}(t_i)$ can be estimated by minimising the sum
+of squares (Equation~\ref{eq:SSI}) for a reference material of known
+and constant $Y/X$-ratio such as a NIST glass. Thanks to the
+exponential fractionation law (Equation~\ref{eq:exponential-law}), the
+$n(b)$ parameters can also be found from any other pair of isotopes
+(e.g., $X$ and $Z$) of the same element.
+
+\section{Atomic abundances}
+
+Once the model parameters ($\alpha_{j,p}, \alpha_{j,D}, \alpha_{j,b}$
+for $1\leq{j}\leq{n(\beta)}$ and $\alpha_{j,\ast}$ for
+$1\leq{j}\leq{n(\ast)}$ with $\ast \in \{f,h,I,b\}$) have been fit to
+the reference materials, the model can be applied to samples.  Given a
+single sweep of mass spectrometer data $p_m(t_i)$, $D_m(t_i)$ and
+$b_m(t_i)$ at time $t_i$, the atomic $P(t_i)$-, $D(t_i)$- and
+$d(t_i)$-abundances can be estimated as $\hat{P}(t_i)$, $\hat{D}(t_i)$
+and $\hat{d}(t_i)$, where:
+
+\begin{equation}
+  \begin{cases}
+    \hat{P}(t_i) = \dfrac{p_m(t_i) - I_p(t_i) - \beta_p(t_i)}{f(t_i) \cdot h(t_i-t_0)} \\
+    \hat{d}(t_i) = \left[b_m(t_i) - I_b(t_i) - \beta_b(t_i)\right] \cdot
+    \dfrac{d}{b} \cdot m^D_b(t_i) \\
+    \hat{D}(t_i) = D_m(t_i) - I_D(t_i) - \beta_D(t_i)
+  \end{cases}
+  \label{eq:PDdhat}
+\end{equation}
+
+The actual values of $\hat{P}(t_i)$, $\hat{D}(t_i)$ and $\hat{d}(t_i)$
+are irrelevant. Only the \emph{relative} amounts matter.  They are
+proportional to the atomic abundances of the parent, daughter and
+sister nuclides, respectively. Equation~\ref{eq:PDdhat} produces one
+set of these values per mass spectrometer cycle. This output is
+directly useful for imaging purposes, when the laser has been used in
+rastering mode. However, most applications require that the sweeps are
+combined per spot or line before the combined data are subjected to
+isochron regression, probability density estimation or weighted
+averaging. The physics-based data reduction paradigm offers two
+natural ways to combine multiple mass spectrometer cycles, depending
+on whether the sample is isotopically homogeneous
+(Section~\ref{sec:averaging-sweeps}) or heterogeneous
+(Section~\ref{sec:internal-isochron}).
+
+\section{Atomic ratios}\label{sec:averaging-sweeps}
+
+Suppose that the true $P(t_i)/D(t_i)$ and $d(t_i)/D(t_i)$ ratios are
+constant across the analysed volume (see
+Section~\ref{sec:internal-isochron} for cases where this assumption is
+not fulfilled). Let $x$ be the true (but unknown) $P/D$-ratio of the
+spot, and let $y$ be its true (but unknown) $d/D$-ratio. Then $x$ and
+$y$ can be estimated using the following model:
+
+\begin{equation}
+  \begin{cases}
+    \hat{P}(t_i) = D'(t_i) \cdot x + \epsilon'_P(t_i) \\
+    \hat{d}(t_i) = D'(t_i) \cdot y + \epsilon'_d(t_i) \\
+    \hat{D}(t_i) = D'(t_i) + \epsilon'_D(t_i) \\
+  \end{cases}
+  \label{eq:D'}
+\end{equation}
+
+\noindent where $D'(t_i)$ is the true (but unknown) amount of $D$ at
+time $t_i$, and $\epsilon'_P(t_i)$, $\epsilon'_D(t_i)$ and
+$\epsilon'_d(t_i)$ are the residuals. The problem can be solved by
+minimising the sum of the squares of the error-weighted residuals,
+$SS_r$. $SS_r$ is obtained using the same formula as
+Equation~\ref{eq:SS} but substituting $\epsilon_\ast$ for
+$\epsilon'_\ast$ and $n$ for $m$, where $m$ is the the number of mass
+spectrometer cycles to be averaged.  The covariance matrix of the
+residuals is obtained from the differenced time series of
+$\hat{P}(t_i)$, $\hat{D}(t_i)$ and $\hat{d}(t_i)$ for
+$1\leq{i}\leq{m}$.\medskip
+
+Minimising the sum of squares is a problem with $2\,m - 2$ degrees of
+freedom. For any given pair of $x$ and $y$, the $D'(t_i)$-values can
+be found directly by solving $\partial{SS_r}/\partial{D'(t_i)}=0$.  It
+is useful to note that Equation~\ref{eq:D'} could also be cast in
+terms of the conventional isochron ratios $x'=P/d$ and $y'=D/d$. The
+resulting ratio estimates are exactly the same as those obtained using
+the inverse isochron formulation.\medskip
+
+The covariance matrix of the least squares estimates for $x$ and $y$
+($\hat{x}$ and $\hat{y}$, say) can be estimated by inverting the
+matrix of second derivatives of $SS_r/2$ with respect to the
+variables. It is advantageous to reparameterise the optimisation in
+terms of two new variables $u$ and $v$ where $x=e^{u}$ and
+$y=e^{v}$. This does not affect the least squares solutions $\hat{x}$
+and $\hat{y}$, but does ensure that the uncertainty estimates are
+consistent between the conventional and inverse isochron ratio
+formulations.
+
+\section{Internal isochron regression}\label{sec:internal-isochron}
+
+The procedure outlined in Section~\ref{sec:averaging-sweeps} produces
+averages and covariance matrices that can be visualised as error
+ellipses on an isochron or concordia diagram. When multiple analyses
+on a given sample record a single date (e.g. in undisturbed igneous
+settings), these averages can be combined with other analyses of the
+same sample to form isochrons, weighted means etc.\medskip
+
+In sedimentary provenance studies, however, it is generally not
+possible to assume that all aliquots of a sample share the same
+radiogenic and inherited components.  In these settings, it is
+customary to infer the radiogenic end-member composition by assuming
+an inherited composition \citep[e.g.,][]{chew2011}. This assumption
+can be avoided by internal isochron regression. Normally, this is done
+by placing several laser spots on a single crystal from the mineral
+phase of interest \citep[e.g.,][]{bevan2021}. The physics-based
+algorithm can achieve the same effect using a single ablation spot or
+line.\medskip
+
+The internal isochron method is based on the same methodology as
+Section~\ref{sec:line} and Equation~\ref{eq:isochroncalibration}.  For
+the sake of illustration, let us use the conventional isochron
+formulation of Equation~\ref{eq:conventional} as a basis for the least
+squares algorithm. Then the estimated time-resolved atomic abundances
+of $P$, $D$ and $d$ can be written as
+
+\begin{equation}
+  \begin{cases}
+    \hat{P}(t_i) = P''(t_i) + \epsilon''_P(t_i) \\
+    \hat{d}(t_i) = d''(t_i) + \epsilon''_d(t_i) \\
+    \hat{D}(t_i) = \dfrac{d''(t_i)}{y_0} + \dfrac{P''(t_i)}{x_0} + \epsilon''_D(t_i)
+  \end{cases}
+  \label{eq:internal_isochrons}
+\end{equation}
+
+Estimates of $x_0$ and $y_0$ are obtained (as $\hat{x}_0$ and
+$\hat{y}_0$) as usual, by minimising the sum of the squared residuals
+($SS_i$, say). In analogy with the isochron calibration procedure of
+Section~\ref{sec:line}, this is done by a nested procedure:
+
+\begin{enumerate}
+\item For each combination of $x_0$ and $y_0$, compute $P''(t_i)$ and
+  $d''(t_i)$ for all time steps $1\leq{i}\leq{m}$ by solving the
+  system of equations
+  $\{\partial{SS_i}/\partial{P''(t_i)}=0,\partial{SS_i}/\partial{d''(t_i)}=0\}$;
+\item Plug $P''(t_i)$ and $d''(t_i)$ into
+  Equation~\ref{eq:internal_isochrons} to estimate the residuals
+  $\epsilon''_P(t)$, $\epsilon''_d(t)$ and $\epsilon''_D(t)$;
+\item Minimise the error-weighted sum of these squared residuals over
+  all the time steps.
+\end{enumerate}
+
+Equation~\ref{eq:internal_isochrons} is based on conventional
+isochrons, but can be reformulated in terms of inverse isochrons
+(building on Equation~\ref{eq:isochroncalibration}).  Note that, for
+internal isochron regression of U--Pb data, this algorithm does not
+explicitly account for the fact that the radiogenic end-member falls
+on the concordia line. The concordia age intercept must be obtained
+separately by determining the intersection of the concordia line and
+the mixing line between $(0,\hat{y}_0)$ and $(\hat{x}_0,0)$.
+
+\section{Systematic uncertainties}\label{sec:systematic-uncertaintiesn}
+
+TODO
+
+\section{Examples}
+
+This Section illustrates key steps of the physics-based data reduction
+workflow with real world examples. The supplementary information
+contains all the data and code required to reproduce these examples.
+
+\subsection{Rb--Sr by LA-ICP-MS/MS}
+
+Figure~\ref{fig:MDC} illustrates the isochron-based calibration
+procedure (Section~\ref{sec:line}) with a single suite of Rb--Sr
+measurements obtained from MDC biotite \citep{redaa2021}, measured on
+an Agilent 8900 LA-ICP-MS/MS instrument, using N$_2$O as the reaction
+gas.  The analysis consists of 154 sweeps of 500\,ms each. The raw
+data consist of secondary electron multiplier counts for
+\textsuperscript{85}Rb ($p_m$, used as a proxy for
+\textsuperscript{87}Rb); \textsuperscript{87}Sr\textsuperscript{16}O
+($D_m$, used as a proxy for \textsuperscript{87}Sr); and
+\textsuperscript{88}Sr\textsuperscript{16}O ($b_m$, used as a proxy
+for \textsuperscript{86}Sr).\medskip
+
+Figures~\ref{fig:MDC}a) and \ref{fig:MDC}b) show the raw measurements
+as empty circles and the fitted data as black circles, where the
+predictions are given by the right hand side of
+Equation~\ref{eq:isochroncalibration} (minus the residual terms
+$\epsilon_\ast(t_i)$), ignoring interferences and mass bias. The
+physics-based algorithm finds the set of $2\,n + n(f) + n(h)$
+parameters ($P(t_i), D(t_i), \alpha_{j,f}, \alpha_{k,h}$ for
+$1\leq{i}\leq{n}$, $1\leq{j}\leq{n(f)}$ and $1\leq{k}\leq{n(h)}$) that
+minimises the sum of the squared differences between the measured and
+fitted values in the three dimensions of the original scale of
+measurements.\medskip
+
+Figure~\ref{fig:MDC}c) shows this optimal fit in time resolved mode.
+The data have been subjected to a logarithmic transformation to cover
+the seven orders of magnitude difference between the
+\textsuperscript{85}Rb signal (highest intensity ion beam) and the
+\textsuperscript{86}Sr\textsuperscript{16}O blank (lowest intensity
+ion beam). An offset has been applied before taking logarithms to
+accommodate zero values. Note that the transformation is only used for
+the visalisation and does not affect any of the calculations.  The
+blank and signal are enclosed by selection boxes. Model fits are shown
+by black lines. For the background, the fit is a 2\textsuperscript{nd}
+order polynomial that is fitted to the blank data for all samples and
+reference materials. For the signal, the calibration only uses MDC
+biotite, with $n(f) = 2$ and $n(h) = 1$.\medskip
+
+Figure~\ref{fig:MDC}d) shows the estimated atomic ratios (obtained
+from Equation~\ref{eq:PDdhat}) of the reference material, effectively
+treating it as a sample to demonstrate its isotopic composition in
+inverse isochron space. It shows that MDC biotite falls on a mixing
+line between a radiogenic endmember $(x_0,0)$ and a non-radiogenic
+endmember $(0,y_0)$. Each white circle represents a mass spectrometer
+integration of a single laser spot. The isochron-based calibration
+essentially minimises the misfit between these points and the mixing
+line.  However, it does so not in isotope ratio space, but in the
+original scale of measurements, as shown in Figures~\ref{fig:MDC}a)
+and \ref{fig:MDC}b).
+
+\subsection{Carbonate U--Pb by single collector LA-ICP-MS}
+
+Figure~\ref{fig:U-Pb} illustrates the isochron-based U--Pb calibration
+method for WC-1 calcite \citep{roberts2017}. WC-1 is a reference
+material that contains significant amounts of common Pb. Independent
+calibration by ID-TIMS shows that its isotopic composition forms a
+mixing line between an inherited
+\textsuperscript{207}Pb/\textsuperscript{206}Pb ratio of $0.85 \pm
+0.04$ and a concordia intercept age of $254.4 \pm 6.4$
+\citep[$2\sigma$]{roberts2017}. These reference values correspond to
+isochron intercept values $x_0 = 24.843$, $y_0 = 0.85$ and $y_1 =
+0.0513$ (Figure~\ref{fig:U-Pb}a), which can be plugged into
+Equation~\ref{eq:UPb} to calibrate the physics-based model.\medskip
+
+Figure~\ref{fig:U-Pb}b) shows the time-resolved \textsuperscript{238}U
+($p_m$), \textsuperscript{206}Pb ($D_m$) and \textsuperscript{207}Pb
+($b_m$) data for one of the WC-1 spot measurements, with the
+best-fitting model shown as a black line. Treating each of these
+integrations as a sample and using Equation~\ref{eq:PDdhat} produces
+76 time-resolved atomic abundance estimates. The Tera-Wasserburg
+ratios of these are shown as circles in Figure~\ref{fig:U-Pb}a). The
+12\textsuperscript{th} mass spectrometer sweep is shown as a black
+circle in both panels for reference.
+
+\subsection{Re--Os dating by LA-ICP-MS/MS}
+
+Figure~\ref{fig:Re-Os} illustrates the data reduction workflow of
+in-situ Re--Os geochronology by LA-ICP-MS/MS, which requires several
+corrections for isobaric interferences and mass bias.  First, the mass
+bias between the reaction products of \textsuperscript{185}Re and
+\textsuperscript{187}Re is corrected by applying
+Equation~\ref{eq:bias} to a reference material that is relatively rich
+in Re and poor in Os \citep[NIST SRM610,][]{jochum2011}
+(Figure~\ref{fig:Re-Os}b). Note that the reaction products of
+\textsuperscript{187}Re are marked as `Os187 -\textgreater{} 251'
+because they interfere with the reaction products of
+\textsuperscript{187}Os.  Following the mass bias correction, this
+\textsuperscript{187}Re-interference is removed using the
+poly-isotopic interference correction of
+Equation~\ref{eq:poly-interference}.\medskip
+
+Second, the mono-isotopic interference of
+\textsuperscript{168}Tm\textsuperscript{16}O on
+\textsuperscript{185}Re is removed by quantifying the reaction rate of
+the chemically similar \textsuperscript{175}Lu to
+\textsuperscript{175}Lu\textsuperscript{16}O. Figure~\ref{fig:Re-Os}b)
+applies Equation~\ref{eq:mono-interference} to the
+\textsuperscript{175}Lu\textsuperscript{16}O that was created in the
+reaction cell (labelled as `Lu175 -\textgreater{} 191') and the
+\textsuperscript{175}Lu\textsuperscript{16}O that was created in the
+plasma, i.e. before the reaction cell (labelled as `Ir191
+-\textgreater{} 191'). The Tm-interference is also calibrated using
+NIST SRM610 reference glass, but using normal ablation conditions, in
+contrast with the mass bias correction of the Re reaction products,
+which used a high fluence to maximise that interference.\medskip
+
+Third, the mass bias between the reaction products of
+\textsuperscript{187}Os and \textsuperscript{189}Os is corrected by
+applying Equation~\ref{eq:bias} to a Re-poor and Os-rich reference
+material \citep[NiS-3,][]{gilbert2013} (Figure~\ref{fig:Re-Os}a).
+Finally, the interference-corrected \textsuperscript{185}Re ($p$), the
+interference- and mass bias-corrected reaction products of
+\textsuperscript{187}Os ($D$), and the reaction products of
+\textsuperscript{189}Os ($d$) are calibrated with the physics-based
+model of Equation~\ref{eq:pointcalibration}, using Q-MolyHill
+molybdenite as a primary reference material with
+$x=22.372\,\pm\,0.042~(1\,\sigma)$ and $y=0$ \citep{tamblyn2024}.
+
+\subsection{Zircon U-Pb by multicollector LA-ICP-MS}
+
+Figure~\ref{fig:Neptune} demonstrates the ratio averaging algorithm of
+Section~\ref{sec:averaging-sweeps} using a U--Pb dataset that was
+acquired on a multicollector mass spectrometer
+(Neptune). \textsuperscript{238}U and \textsuperscript{206}Pb were
+measured on Faraday detectors (values $<1$\,V), whereas
+\textsuperscript{207}Pb was measured on a secondary electron
+multiplier (values $>10^5$\,Hz). The different units of the daughter
+and sister isotope naturally results in signal ratios that are vastly
+different from the atomic ratios (Figure~\ref{fig:Neptune}a). The
+effect of the different units can be removed with the mass bias
+correction procedure of Section~\ref{sec:bias}. In this case, the mass
+bias was corrected by normalising against the known
+\textsuperscript{207}Pb/\textsuperscript{206}Pb ratio of 91500
+zircon. Instrument drift and elemental fractionation were corrected
+using the same reference material.\medskip
+
+Following calibration, the atomic abundances $\hat{P}$, $\hat{D}$ and
+$\hat{d}$ are calculated with Equation~\ref{eq:PDdhat}. The mean of
+the inverse ratios is estimated (as $\{\hat{x},\hat{y}\}$) by
+minimising the sum of the squared residuals $\epsilon'_P$,
+$\epsilon'_D$ and $\epsilon'_d$
+(Equation~\ref{eq:D'}). Figure~\ref{fig:Neptune}b shows the residuals
+of $D$ and $P$ for the 292 sweeps of an unspecified sample.  The final
+value for $\{\hat{x},\hat{y}\}$ and its uncertainty envelope are shown
+as a blue error ellipse in Figure~\ref{fig:Neptune}c) along with the
+292 time-resolved $\hat{P}/\hat{D}$ and $\hat{d}/\hat{D}$ ratios (in
+grey). Figure~\ref{fig:Neptune}d) zooms into the error ellipses.  It
+compares the outcome of the physics-based ratio averaging procedure
+(shown in blue) with the heuristic mean of the Tera-Wasserburg ratios
+approach (green) and the mean of the Wetherill ratios (yellow,
+following conversion to Tera-Wasserburg space). The difference between
+the green and yellow ellipses demonstrates the non-invertibility
+problem discussed in Section~\ref{sec:intro}. Only one estimate is
+shown for the physics based approach because it is invertible. Note
+that this estimate is more precise than that of the heuristic
+alternatives.
+
+\subsection{Lu--Hf dating by internal isochron regression}
+
+The internal isochron regression method of
+Section~\ref{sec:internal-isochron} is illustrated with a Lu--Hf
+example (Figure~\ref{fig:internochron}). In contrast with the previous
+examples, this dataset was not acquired from a stationary laser spot,
+but by moving the laser stage during ablation. The resulting data
+cover a sequence of 84 sweeps across a large crystal of GWA-1 garnet.
+Figure~\ref{fig:internochron}a) shows the raw
+\textsuperscript{176}Lu/\textsuperscript{176}Hf and
+\textsuperscript{178}Lu/\textsuperscript{176}Hf ratio measurements.
+The strong non-stationarity of these ratios reflects the compositional
+zoning of the GWA-1 garnet, which results in the time-resolved signal
+effectively `travelling' up and down an inverse isochron as the laser
+samples different mixing proportions between the radiogenic and
+inherited end-member compositions
+(Figure~\ref{fig:internochron}b).\medskip
+
+Conventional LA-ICP-MS data reduction requires the selection of `flat'
+segments of the time-resolved signal, an impossible task for this
+particular sample. The physics-based internal isochron formulation of
+Equation~\ref{eq:internal_isochrons} is specifically designed to meet
+this challenge. It minimises the error-weighted sum of the square
+differences between the estimated atomic abundances of
+\textsuperscript{176}Lu ($\hat{P}$), \textsuperscript{176}Hf
+($\hat{D}$) and \textsuperscript{177}Lu ($\hat{d}$), shown as white
+circles; and the isochron composition ($P''$, $d''$ and $D'' \equiv
+d''/\hat{y}_0 + P''/\hat{x}_0$), shown as black circles in
+Figures~\ref{fig:internochron}c) and \ref{fig:internochron}d).\medskip
+
+\subsection{Accuracy test}
+
+Hier kunnen we een aantal inverse isochronen en concordia-diagramma's
+tonen om te bewijzen dat \texttt{KJ} accuraat is. Kun jij daarvoor
+zorgen?  Ik ben moe :-)
+
+\section{Implementation in \texttt{KJ}}\label{sec:KJ}
+
+The physics-based algorithm is so different from the ad hoc algorithms
+of Section~\ref{sec:intro} that it cannot easily be integrated in
+existing data reduction software. We have therefore implemented them
+in an entirely new data reduction platform. \texttt{KJ} is free and
+open software, written in \texttt{Julia} \citep{bezanson2017} that
+provides functions for U--Pb, Rb--Sr, Lu--Hf, Re--Os and K--Ca
+geochronology.  Other methods such as La--Ba will be added
+later. \texttt{KJ} also includes basic functionality to calculate
+chemical concentrations and produce compositional maps.\medskip
+
+There are currently two ways to use \texttt{KJ}, with a third one
+being under development:
+\begin{enumerate}
+\item{A command line API (application programming interface)}
+\item{A text-based user interface (TUI)}
+\item{A graphical user interface (GUI)}
+\end{enumerate}
+  
+The API can be used to create \texttt{Julia} scripts to process mass
+spectrometer data stored in text files. The software accommodates
+analytical sequences in which each analysis is stored in a separate
+file, but can also parse pooled data files based on a separate laser
+log. After installing \texttt{Julia} on the user's system, \texttt{KJ}
+can be installed by entering the following command at the
+\texttt{Julia} console:
+
+\begin{verbatim}
+using Pkg
+Pkg.add("https://github.com/pvermees/KJ.jl")
+\end{verbatim}
+
+Once installed, the package can be loaded to the workspace by
+entering:
+
+\begin{verbatim}
+using KJ
+\end{verbatim}
+    
+To find the file path of an example U--Pb dataset on the user's
+system:
+    
+\begin{verbatim}
+data_path = joinpath(pkgdir(KJ), "test", "data", "U-Pb")
+\end{verbatim}
+
+Here is a simple script that processes the U-Pb dataset using
+Ple\v{s}ovi\c{c}e and GJ-1 zircon as primary reference materials and
+exporting the results for 91500 zircon to a \texttt{.json} file that
+can be opened in \texttt{IsoplotR} \citep{vermeesch2018c}:
+
+\begin{verbatim}
+run = load(data_path);
+refmats = Dict("STDCZ" => "Plesovice", "GJ1" => "GJ1");
+method = Gmethod(groups = refmats);
+fit = process!(run, method);
+export2IsoplotR(run, method, fit; prefix = "91500");
+\end{verbatim}
+
+More advanced scripts to reproduce the figures in this paper are
+provided in the supplementary information.\medskip
+
+Because \texttt{Julia} programming provides a steep learning curve to
+many geochronologists, \texttt{KJ} also comes with an intuitive and
+self-explanatory TUI, which can be activated by entering the following
+commands at the \texttt{Julia} console:
+
+\begin{verbatim}
+using KJ
+TUI()
+\end{verbatim}
+
+This prints the following selection menu at the console:
+\begin{verbatim}
+--------
+ KJ 1.0 
+--------
+
+r: Read data files[*]
+m: Specify the method[*]
+t: Tabulate the samples
+v: View and adjust each sample
+i: Interferences
+f: Fractionation[*]
+b: Mass bias
+p: Process the data[*]
+e: Export the results
+l: Logs and templates
+o: Options
+u: Update
+c: Clear
+a: Extra
+x: Exit
+?: Help
+\end{verbatim}
+
+Compulsory steps are marked by an asterisk (\texttt{[*]}). To read the
+mass spectrometer data into \texttt{KJ}, simply type `\texttt{r}' at
+the console and proceed; for contextual help, type `\texttt{?}' and so
+forth. All the keystrokes in a \texttt{KJ} TUI session can be saved in
+a text file that can be accessed under item `\texttt{l}' of the menu
+(`\texttt{Logs and templates}'). The logs provide a fully transparent
+and reproducible overview of the data reduction workflow, including
+the choice of selection windows (dotted lines in
+Figures~\ref{fig:MDC}c, \ref{fig:U-Pb}b and \ref{fig:internochron}a).
+Log files can be shared with other geochronologists, along with the
+raw data files, thereby providing fully FAIR \citep[Findable,
+  Accessible, Interoperable and Reproducible;][]{wilkinson2016} access
+to geochronological data.
+\medskip
+
+In addition to the API and TUI, we are also developing a GUI to make
+the \texttt{KJ} user experience more similar to existing, proprietary
+software packages. This GUI will also be written in \texttt{Julia},
+using the \texttt{Makie} framework \citep{danisch2021}, but will be
+released as a separate package. This clean separation between the main
+calculation engine and the GUI follows \texttt{IsoplotR}'s design
+philosopy \citep{vermeesch2018c}.  It keeps the main package lean
+whilst allowing alternative user interfaces to be developed by third
+parties if so desired.
+
+\section{Conclusions}
+
+This paper introduced a new data reduction paradigm for geochronology
+by LA-ICP-MS. Whereas existing methods manipulate the data to fit a
+model (by averaging, subtracting and detrending signals), the new
+method adjusts the model parameters to fit the data whilst leaving the
+measurements untouched. Unlike the ad-hoc LA-ICP-MS data reduction
+algorithms of Section~\ref{sec:intro}, the physics-based approach is
+invertible and independent of dwell-times, whilst still being capable
+of capturing transient signals.\medskip
+
+The new paradigm is needed to take full advantage of the steady stream
+of technological advances in mass spectrometry that have occurred over
+the past two decades, such as the development of low noise electronic
+components \cite{szymanowski2020,cox2020} and a new generation of
+laser ablation systems that achieve ever greater analytical precision
+at ever greater spatial resolution \cite{muller2009,vanmalderen2016}.
+The advent of reaction cell technology and LA-ICP-MS/MS have triggered
+a veritable revolution, enabling high throughput geochronology of
+mineralogies and lithologies that were previously difficult to date
+\citep{zack2016,glorie2024,simpson2024}.\medskip
+
+Existing data reduction approaches such as the ratio-of-the-means and
+mean-of-the-ratios methods struggle to accommodate these new types of
+data.  The physics-based approach handles them with ease. In its
+current form, the method incorporates two types of `physics', namely
+the isochron equation (Equation~\ref{eq:physics}) and the kinetic
+isotope fractionation law (Equation~\ref{eq:exponential-law}).
+However, other types of physics can be added to the model.  For
+example, instead of using a least squares objective function to
+minimise the residuals, the optimisation could be done using
+physics-informed likelihood function that accounts for the physics of
+the ion detection system, whereby Faraday detector signals are
+evaluated using a Gaussian likelihood function, and secondary electron
+multiplier signals are treated using a Poisson likelihood function
+\citep{vermeesch2022}.  The modularity of the new data reduction
+paradigm also allows its components to be `swapped out'. For example,
+the two dimensional U--Pb isochron formulation of
+Equation~\ref{eq:UPb} can be replaced with a three dimensional
+total-Pb/U isochron.\medskip
+
+In addition to replacing existing data reduction workflows, the
+physics-based data reduction paradigm also enables entirely new
+applications. For example, the internal isochron regression method of
+Section~\ref{sec:internal-isochron} allows the construction of both
+the inherited and radiogenic end-member compositions of a beta-decay
+system from a single set of time-resolved mass spectrometer data,
+without the need to divide the data into subsets prior to conventional
+isochron regression. Figure~\ref{fig:internochron} demonstrated this
+approach using a single LA-ICP-MS/MS transect across a garnet crystal.
+The same approach could also be applied to raster layouts. Pairing the
+internal regression algorith with unsupervised machine learning
+methods such as principal component analysis could potentially yield
+multiple isochrons from a single time-resolved mass spectrum.\medskip
+
+Although this paper has focussed on LA-ICP-MS, the physics-based data
+reduction paradigm is equally applicable to other types of mass
+spectrometers such as thermal ionisation, secondary ion and noble gas
+mass spectrometry. Of course, different types of mass spectrometry
+involve different types of physics, such as isotope dilution, neutron
+irradiation and so forth.\medskip
+
+The introduction of a new `data driven' data reduction paradigm
+provides an opportunity to bring geochronology into the realm of FAIR
+data processing \citep{wilkinson2016}. \texttt{KJ} presents a first
+attempt to create fully transparent and open data reduction workflows
+to LA-ICP-MS based geochronology. As this paper demonstrates, FAIR
+geochronology can be achieved by releasing the raw mass spectrometer
+measurements along with detailed instructions (scripts or log files)
+to turn those measurements into isotopic ratio estimates. This is
+important for three reasons.\medskip
+
+First, fully transparent data processing pipelines benefit academic
+integrity by allowing peer inspection of subjective data processing
+steps such as the selection of signal windows and the removal of
+perceived `outliers'. This aspect of the FAIR data principles can be
+used to detect observer bias \citep{vermeesch2026}.\medskip
+
+Second, FAIR data make geochronology more future proof. The current
+generation of geochronological databases stores isotopic data as
+relatively small tables of isotopic ratio estimates. Any potential
+biases that may affect these estimates (such as the difference between
+the Tera-Wasserburg and Wetherill ratio averages of
+Figure~\ref{fig:Neptune}d) cannot be undone. Releasing the raw data
+along with free and open data reduction software changes this.  Should
+the physics-based methods implemented in \texttt{KJ} be updated in the
+future, or replaced by another paradigm, then those future changes
+could be applied to the old data retrospectively.  This significantly
+improves the `shelf life' of mass spectrometer data.\medskip
+
+Third, FAIR data processing software facilitates higher order meta
+analyses that combine datasets from different
+laboratories. Inter-laboratory comparison studies reveal systematic
+differences between isotopic ratio estimates obtained by different
+data reduction packages \citep{horstwood2016}.  This poses problems
+when multiple results need to be combined, for example to construct
+the geologic timescale. The ability to go back to the raw data and
+reprocess them using a common platform will remove one source of
+random uncertainty and benefit the precision of the results.
+
+\section{Acknowledgments}
+
+This research has been supported by the Natural Environment Research
+Council (grant no. NE/T001518/1), awarded to Pieter Vermeesch.  The
+Neptune dataset of Figure~\ref{fig:Neptune} was provided by Hugo
+Moreira (Portsmouth).
+
+\bibliographystyle{/home/pvermees/Dropbox/abbrvplainnat.bst}
+\bibliography{/home/pvermees/Dropbox/biblio.bib}
+
+\section*{Figures}
+
+\begin{figure}[!ht]
+  \centering
+  \includegraphics[width=\linewidth]{figures/MDC.pdf}
+  \captionsetup{width=\linewidth}
+  \caption{a) and b) scatter plots of the measured ($P_m(t)$, $D_m(t)$
+    and $d_m(t)$, empty circles) and predicted ($P'(t) + b_P(t)$,
+    $D'(t) + b_D(t)$ and $d'(t) + b_d(t)$, filled circles) values of
+    Rb--Sr data for MDC biotite; c) the time-resolved mass
+    spectrometer signals (coloured circles) of the same analysis, with
+    the model predictions shown as a black line; d) the estimated
+    atomic ratios shown as an inverse isochron with 80 individual mass
+    spectrometer measurements marked as circles, with $\hat{P}$ =
+    \textsuperscript{87}Rb, $\hat{D}$ = \textsuperscript{87}Sr and
+    $\hat{d}$ = \textsuperscript{86}Sr. The logarithmic transformation
+    in panel c) uses an offset of 10 to avoid problems with zero
+    values.}
+  \label{fig:MDC}
+\end{figure}
+
+\begin{figure}[!ht]
+  \centering \includegraphics[width=\linewidth]{figures/WC1.pdf}
+  \caption{Application of the new method to U--Pb data for a single
+    spot analysis of WC-1 calcite \citep{roberts2017}.  a)
+    Tera-Wasserburg diagram with the estimated atomic ratios of each
+    mass spectrometer sweep shown as empty grey circles, and the
+    12\textsuperscript{th} (out of 76) sweep filled in black. b)
+    time-resolved signals of the same data.}
+  \label{fig:U-Pb}
+\end{figure}
+
+\begin{figure}[!ht]
+  \centering
+  \includegraphics[width=\linewidth]{figures/ReOs.pdf}
+  \caption{Key steps of the Re--Os data reduction process. a) mass
+    bias correction for Re using NIST SRM610; b) interference
+    correction for \textsuperscript{169}Tm\textsuperscript{16}O on
+    \textsuperscript{185}Re, using the
+    \textsuperscript{175}Lu\textsuperscript{16}O/\textsuperscript{175}Lu
+    reaction rate as a proxy; c) mass bias correction for Os using
+    NiS-3; d) elemental fractionation, down-hole fractionation and
+    drift correction using QMolyHill molybdenite as a primary
+    reference material. Legends contain the names of the mass
+    spectrometer channels, as defined in the main text.}
+  \label{fig:Re-Os}
+\end{figure}
+
+\begin{figure}[!ht]
+  \centering
+  \includegraphics[width=\linewidth]{figures/Neptune.pdf}
+  \caption{a) multicollector U--Pb data for a zircon sample of unknown
+    origin; b) residuals of Equation~\ref{eq:D'} for $P$
+    (\textsuperscript{238}U) and $D$ (\textsuperscript{206}Pb); c)
+    atomic Tera-Wasserburg ratio estimates ($\hat{d}/\hat{D}$
+    vs. $\hat{P}/\hat{D}$) as grey circles, with the mean ratios shown
+    as coloured ellipses; d) zoomed view of the ratio means, with the
+    outcome of the physics-based procedure shown in blue and the
+    ratios of the mean Tera-Wasserburg and inverted Wetherill ratios
+    shown as green and yellow ellipses, respectively.}
+  \label{fig:Neptune}
+\end{figure}
+
+\begin{figure}[!ht]
+  \centering
+  \includegraphics[width=\linewidth]{figures/internochron.pdf}
+  \caption{a) raw mass spectrometer signals for a line of 152 Lu--Hf
+    analyses (background + signal) on a single grain of GWA-1 garnet
+    \citep[ID-TIMS age: ${1267.0}\pm{3.0}$\,Ma,][]{ribeiro2024}; b)
+    internal isochron for 83 signal sweeps from from this garnet, with
+    the 2$\sigma$ prediction interval for the d/D-ratio shown in blue;
+    c) and d) pairwise comparison of the observed (white) and
+    predicted (black) atomic abundances of the daughter ($\hat{D}$),
+    parent ($\hat{P}$) and sister ($\hat{d}$) isotopes.}
+  \label{fig:internochron}
+\end{figure}
+
+\end{document}
